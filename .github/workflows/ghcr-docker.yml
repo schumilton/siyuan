@@ -1,0 +1,158 @@
+name: Build and Push Docker Image (GHCR)
+
+on:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'screenshots/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ghcr-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image metadata
+        id: meta
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          VERSION="$(jq -er .version app/package.json)"
+          SHORT_SHA="$(git rev-parse --short=10 HEAD)"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve prebuilt ONNX artifact
+        id: onnx
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          ONNX_IMAGE=$(python3 - <<'EOF'
+          import importlib.util, os, pathlib
+          spec = importlib.util.spec_from_file_location("b", "scripts/build-docker-onnx.py")
+          m = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(m)
+          platform = os.environ["PLATFORM"]
+          arch = os.environ["ARCH"]
+          try:
+              key, _ = m.inputs(pathlib.Path("."), platform)
+              resolved = m.resolve(f"b3log/siyuan:onnx-{arch}-{key}")
+              print(resolved if resolved else "onnx-artifact")
+          except Exception:
+              print("onnx-artifact")
+          EOF
+          )
+          echo "Resolved ONNX_IMAGE=${ONNX_IMAGE}"
+          echo "onnx_image=${ONNX_IMAGE}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            ONNX_IMAGE=${{ steps.onnx.outputs.onnx_image }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.version }}
+          cache-from: type=gha,scope=ghcr-docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=ghcr-docker-${{ matrix.arch }}
+          provenance: false
+
+      - name: Export digest
+        run: |
+          mkdir -p /tmp/digests
+          echo "${{ steps.build.outputs.digest }}" > "/tmp/digests/${{ matrix.arch }}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Create multi-arch manifest
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            app/package.json
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Create and push multi-arch manifest
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+          VERSION="$(jq -er .version app/package.json)"
+          SHORT_SHA="$(git rev-parse --short=10 HEAD)"
+          AMD64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/amd64)"
+          ARM64_DIGEST="$(tr -d '[:space:]' < /tmp/digests/arm64)"
+          docker buildx imagetools create \
+            --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            -t "${IMAGE}:latest" \
+            -t "${IMAGE}:v${VERSION}-custom" \
+            -t "${IMAGE}:sha-${SHORT_SHA}" \
+            "${IMAGE}@${AMD64_DIGEST}" \
+            "${IMAGE}@${ARM64_DIGEST}"
+          docker buildx imagetools inspect "${IMAGE}:latest"
