@@ -268,3 +268,117 @@ func TestServeMultiplexedRefreshesCertificateForConnectionLocalIP(t *testing.T) 
 		t.Fatal("ServeMultiplexed did not stop after closing the listener")
 	}
 }
+
+func TestCustomTLSCertificateSkipsIPRegenerationAndHotReloads(t *testing.T) {
+	dir := t.TempDir()
+	caDir := filepath.Join(dir, "ca")
+	customDir := filepath.Join(dir, "custom")
+	confDir := filepath.Join(dir, "conf")
+	if err := os.MkdirAll(caDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(customDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(confDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	previousConfDir := ConfDir
+	ConfDir = confDir
+	t.Cleanup(func() { ConfDir = previousConfDir })
+
+	caCertPath := filepath.Join(caDir, TLSCACertFilename)
+	caKeyPath := filepath.Join(caDir, TLSCAKeyFilename)
+	if err := generateCACert(caCertPath, caKeyPath); err != nil {
+		t.Fatalf("generate CA certificate failed: %s", err)
+	}
+	caCert, caKey, err := loadCA(caCertPath, caKeyPath)
+	if err != nil {
+		t.Fatalf("load CA certificate failed: %s", err)
+	}
+
+	customCertPath := filepath.Join(customDir, "ts.crt")
+	customKeyPath := filepath.Join(customDir, "ts.key")
+
+	key1, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert1DER, _, err := createServerCertificate(caCert, caKey, key1, nil, []string{"server1.ts.net"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = writeCertAndKey(customCertPath, customKeyPath, cert1DER, key1); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("SIYUAN_TLS_CERT_FILE", customCertPath)
+	t.Setenv("SIYUAN_TLS_KEY_FILE", customKeyPath)
+
+	gotCertPath, gotKeyPath, err := GetOrCreateTLSCert()
+	if err != nil {
+		t.Fatalf("GetOrCreateTLSCert failed: %s", err)
+	}
+	if gotCertPath != customCertPath || gotKeyPath != customKeyPath {
+		t.Fatalf("unexpected custom cert paths: got (%s, %s), want (%s, %s)", gotCertPath, gotKeyPath, customCertPath, customKeyPath)
+	}
+	if entries, readErr := os.ReadDir(confDir); readErr != nil || len(entries) != 0 {
+		t.Fatalf("expected no generated certs in ConfDir, got entries=%v err=%v", entries, readErr)
+	}
+
+	manager, err := getTLSCertManager(gotCertPath, gotKeyPath)
+	if err != nil {
+		t.Fatalf("getTLSCertManager failed: %s", err)
+	}
+
+	certBytesBefore, err := os.ReadFile(customCertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hello := &tls.ClientHelloInfo{
+		Conn: &tlsManagerTestConn{localAddr: &net.TCPAddr{IP: net.ParseIP("172.17.0.2"), Port: 6806}},
+	}
+	served1, err := manager.GetCertificate(hello)
+	if err != nil {
+		t.Fatalf("GetCertificate (initial) failed: %s", err)
+	}
+	if served1.Leaf == nil || len(served1.Leaf.DNSNames) != 1 || served1.Leaf.DNSNames[0] != "server1.ts.net" {
+		t.Fatalf("unexpected initial leaf DNSNames: %+v", served1.Leaf)
+	}
+	certBytesAfter, err := os.ReadFile(customCertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(certBytesBefore, certBytesAfter) {
+		t.Fatal("custom TLS certificate file was modified unexpectedly")
+	}
+
+	key2, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert2DER, _, err := createServerCertificate(caCert, caKey, key2, nil, []string{"server2.ts.net"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = writeCertAndKey(customCertPath, customKeyPath, cert2DER, key2); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err = os.Chtimes(customCertPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chtimes(customKeyPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+
+	served2, err := manager.GetCertificate(hello)
+	if err != nil {
+		t.Fatalf("GetCertificate (reloaded) failed: %s", err)
+	}
+	if served2.Leaf == nil || len(served2.Leaf.DNSNames) != 1 || served2.Leaf.DNSNames[0] != "server2.ts.net" {
+		t.Fatalf("custom TLS certificate did not hot-reload, got leaf DNSNames: %+v", served2.Leaf)
+	}
+}

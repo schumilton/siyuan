@@ -35,9 +35,31 @@ const (
 	tlsServerCertValid = 365 * 24 * time.Hour
 )
 
+// CustomTLSCertPaths returns externally managed TLS certificate and key paths when both
+// SIYUAN_TLS_CERT_FILE and SIYUAN_TLS_KEY_FILE are configured.
+func CustomTLSCertPaths() (certPath, keyPath string, ok bool) {
+	certPath = strings.TrimSpace(os.Getenv("SIYUAN_TLS_CERT_FILE"))
+	keyPath = strings.TrimSpace(os.Getenv("SIYUAN_TLS_KEY_FILE"))
+	if certPath == "" || keyPath == "" {
+		return "", "", false
+	}
+	return filepath.Clean(certPath), filepath.Clean(keyPath), true
+}
+
 // GetOrCreateTLSCert returns paths to existing TLS certificates or generates new ones signed by a local CA.
 // Certificates are stored in the conf directory of the workspace.
 func GetOrCreateTLSCert() (certPath, keyPath string, err error) {
+	if customCert, customKey, ok := CustomTLSCertPaths(); ok {
+		if !gulu.File.IsExist(customCert) || !gulu.File.IsExist(customKey) {
+			err = fmt.Errorf("custom TLS certificate or key not found [%s, %s]", customCert, customKey)
+			logging.LogErrorf("%s", err)
+			return "", "", err
+		}
+		logging.LogInfof("using custom TLS certificates [%s, %s]", customCert, customKey)
+		MarkTLSEnforced()
+		return customCert, customKey, nil
+	}
+
 	certPath = filepath.Join(ConfDir, TLSCertFilename)
 	keyPath = filepath.Join(ConfDir, TLSKeyFilename)
 	caCertPath := filepath.Join(ConfDir, TLSCACertFilename)

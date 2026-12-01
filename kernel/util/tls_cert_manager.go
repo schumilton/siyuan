@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -27,12 +28,18 @@ const tlsCertMaxIPAddresses = 128
 type tlsCertificateState struct {
 	certificate tls.Certificate
 	leaf        *x509.Certificate
+	certModTime time.Time
+	certSize    int64
+	keyModTime  time.Time
+	keySize     int64
 }
 
 type tlsCertManager struct {
 	certPath   string
+	keyPath    string
 	caCertPath string
 	caKeyPath  string
+	custom     bool
 
 	refreshMu sync.Mutex
 	state     atomic.Pointer[tlsCertificateState]
@@ -60,11 +67,16 @@ func getTLSCertManager(certPath, keyPath string) (*tlsCertManager, error) {
 		return nil, err
 	}
 
+	customCert, customKey, hasCustom := CustomTLSCertPaths()
+	isCustom := hasCustom && filepath.Clean(certPath) == customCert && filepath.Clean(keyPath) == customKey
+
 	certDir := filepath.Dir(certPath)
 	manager := &tlsCertManager{
 		certPath:   certPath,
+		keyPath:    keyPath,
 		caCertPath: filepath.Join(certDir, TLSCACertFilename),
 		caKeyPath:  filepath.Join(certDir, TLSCAKeyFilename),
+		custom:     isCustom,
 	}
 	manager.state.Store(state)
 	tlsCertManagers.managers[managerKey] = manager
@@ -96,13 +108,34 @@ func loadTLSCertificateState(certPath, keyPath string) (*tlsCertificateState, er
 		return nil, err
 	}
 	certificate.Leaf = leaf
-	return &tlsCertificateState{certificate: certificate, leaf: leaf}, nil
+
+	certInfo, err := os.Stat(certPath)
+	if err != nil {
+		return nil, err
+	}
+	keyInfo, err := os.Stat(keyPath)
+	if err != nil {
+		return nil, err
+	}
+
+	return &tlsCertificateState{
+		certificate: certificate,
+		leaf:        leaf,
+		certModTime: certInfo.ModTime(),
+		certSize:    certInfo.Size(),
+		keyModTime:  keyInfo.ModTime(),
+		keySize:     keyInfo.Size(),
+	}, nil
 }
 
 func (manager *tlsCertManager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 	state := manager.state.Load()
 	if state == nil {
 		return nil, fmt.Errorf("TLS certificate is not initialized")
+	}
+
+	if manager.custom {
+		return manager.getCustomCertificate(state)
 	}
 
 	var localIP net.IP
@@ -115,6 +148,49 @@ func (manager *tlsCertManager) GetCertificate(hello *tls.ClientHelloInfo) (*tls.
 		return &state.certificate, nil
 	}
 	return manager.refreshCertificate(localIP)
+}
+
+func tlsCertificateFilesUnchanged(state *tlsCertificateState, certPath, keyPath string) (bool, error) {
+	certInfo, err := os.Stat(certPath)
+	if err != nil {
+		return false, err
+	}
+	keyInfo, err := os.Stat(keyPath)
+	if err != nil {
+		return false, err
+	}
+	unchanged := certInfo.ModTime().Equal(state.certModTime) &&
+		certInfo.Size() == state.certSize &&
+		keyInfo.ModTime().Equal(state.keyModTime) &&
+		keyInfo.Size() == state.keySize
+	return unchanged, nil
+}
+
+func (manager *tlsCertManager) getCustomCertificate(state *tlsCertificateState) (*tls.Certificate, error) {
+	if unchanged, err := tlsCertificateFilesUnchanged(state, manager.certPath, manager.keyPath); err == nil && unchanged {
+		return &state.certificate, nil
+	}
+
+	manager.refreshMu.Lock()
+	defer manager.refreshMu.Unlock()
+
+	currentState := manager.state.Load()
+	if currentState == nil {
+		return nil, fmt.Errorf("TLS certificate is not initialized")
+	}
+	if unchanged, err := tlsCertificateFilesUnchanged(currentState, manager.certPath, manager.keyPath); err == nil && unchanged {
+		return &currentState.certificate, nil
+	}
+
+	newState, err := loadTLSCertificateState(manager.certPath, manager.keyPath)
+	if err != nil {
+		logging.LogWarnf("failed to reload custom TLS certificates [%s, %s], keeping existing certificate: %s", manager.certPath, manager.keyPath, err)
+		return &currentState.certificate, nil
+	}
+
+	manager.state.Store(newState)
+	logging.LogInfof("reloaded custom TLS certificates [%s, %s]", manager.certPath, manager.keyPath)
+	return &newState.certificate, nil
 }
 
 func (manager *tlsCertManager) refreshCertificate(localIP net.IP) (*tls.Certificate, error) {
