@@ -473,7 +473,7 @@ func syncAdmission(boot, exit, byHand bool) (bool, string) {
 		}
 		return false, ""
 	}
-	if nil == Conf.GetUser() {
+	if conf.ProviderSiYuan == confSyncReadSnapshot.Provider && nil == Conf.GetUser() {
 		return false, ""
 	}
 
