@@ -41,10 +41,10 @@ while [[ "$#" -gt 0 ]]; do
     esac
 done
 
-# Change ownership of relevant directories, including the workspace directory
-echo "Adjusting ownership of /opt/siyuan, /home/siyuan/, and ${WORKSPACE_DIR}"
-chown -R "${PUID}:${PGID}" /opt/siyuan
-chown -R "${PUID}:${PGID}" /home/siyuan/
+# Change ownership of writable directories (avoid costly overlayfs copy-up on /opt/siyuan)
+echo "Adjusting ownership of /home/siyuan/ and ${WORKSPACE_DIR}"
+mkdir -p /home/siyuan "${WORKSPACE_DIR}"
+chown -R "${PUID}:${PGID}" /home/siyuan
 chown -R "${PUID}:${PGID}" "${WORKSPACE_DIR}"
 
 # Switch to the newly created user and start the main process with all arguments
